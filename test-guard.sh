@@ -168,6 +168,62 @@ out=$(printf '{"tool_name":"Bash","tool_input":{"command":"rm -rf /tmp/y"}}' \
   || { printf '  \033[31mFAIL\033[0m still allowed after the marker went\n'; fail=$((fail+1)); }
 unset ASK_ALLOW_ALL
 
+# Everything above drives claude-guard, because the rules it is testing are in
+# guard-rules and shared. What is left is the bit each wrapper does its own
+# way: saying yes and saying no on its own agent's wire.
+
+echo "== codex is told yes by silence =="
+# Codex rejects permissionDecision:allow outright, so a permitted command has
+# to come back as nothing at all.
+out=$(printf '{"tool_name":"Bash","tool_input":{"command":"ls -la /etc"}}' \
+      | ASK_GUARD_TTY=/dev/null timeout 5 ./tools/codex-guard 2>/dev/null); rc=$?
+[ "$rc" = 0 ] && [ -z "$out" ] \
+  && { printf '  \033[32mok\033[0m   read-only command prints nothing, exits 0\n'; pass=$((pass+1)); } \
+  || { printf '  \033[31mFAIL\033[0m want silence, got rc=%s [%s]\n' "$rc" "$out"; fail=$((fail+1)); }
+
+echo "== codex is told no in json, always with a reason =="
+# A deny with an empty reason is rejected by codex too, so the reason matters.
+out=$(printf '{"tool_name":"Bash","tool_input":{"command":"rm -rf /tmp/x"}}' \
+      | ASK_GUARD_TTY=/dev/null timeout 5 ./tools/codex-guard 2>/dev/null)
+d=$(printf '%s' "$out" | jq -r '.hookSpecificOutput.permissionDecision // "none"')
+r=$(printf '%s' "$out" | jq -r '.hookSpecificOutput.permissionDecisionReason // ""')
+[ "$d" = deny ] && { printf '  \033[32mok\033[0m   a declined command is denied\n'; pass=$((pass+1)); } \
+                || { printf '  \033[31mFAIL\033[0m want deny got %s\n' "$d"; fail=$((fail+1)); }
+[ -n "$r" ] && { printf '  \033[32mok\033[0m   the denial carries a reason\n'; pass=$((pass+1)); } \
+             || { printf '  \033[31mFAIL\033[0m denial had no reason\n'; fail=$((fail+1)); }
+
+echo "== an apply_patch says which file =="
+# Codex has no Write tool. It sends a patch, and the question you are being
+# asked is which file it lands in.
+patch='*** Begin Patch\n*** Add File: /tmp/one\n+hi\n*** Update File: /tmp/two\n-a\n+b\n*** End Patch'
+printf '{"tool_name":"apply_patch","tool_input":{"command":%s}}' \
+  "$(printf "$patch" | jq -Rs .)" > "$TMP/patch.json"
+ASK_GUARD_TTY="$TMP/shown" timeout 5 ./tools/codex-guard < "$TMP/patch.json" >/dev/null 2>&1
+shown=$(cat "$TMP/shown" 2>/dev/null)
+contains_both=0
+case "$shown" in *"Add /tmp/one"*) case "$shown" in *"Update /tmp/two"*) contains_both=1 ;; esac ;; esac
+[ "$contains_both" = 1 ] \
+  && { printf '  \033[32mok\033[0m   both files named at the prompt\n'; pass=$((pass+1)); } \
+  || { printf '  \033[31mFAIL\033[0m prompt showed: %s\n' "$shown"; fail=$((fail+1)); }
+case "$shown" in *"+hi"*) printf '  \033[31mFAIL\033[0m the whole patch was dumped\n'; fail=$((fail+1)) ;;
+                       *) printf '  \033[32mok\033[0m   the patch body is not dumped\n'; pass=$((pass+1)) ;; esac
+
+echo "== an unparseable patch still asks, and is capped =="
+printf '{"tool_name":"apply_patch","tool_input":{"command":"%s"}}' "$(printf 'x%.0s' {1..500})" \
+  > "$TMP/big.json"
+ASK_GUARD_TTY="$TMP/big-shown" timeout 5 ./tools/codex-guard < "$TMP/big.json" >/dev/null 2>&1
+n=$(wc -c < "$TMP/big-shown" 2>/dev/null || echo 0)
+[ "$n" -gt 0 ] && [ "$n" -lt 400 ] \
+  && { printf '  \033[32mok\033[0m   asked, and the prompt stayed short (%s bytes)\n' "$n"; pass=$((pass+1)); } \
+  || { printf '  \033[31mFAIL\033[0m prompt was %s bytes\n' "$n"; fail=$((fail+1)); }
+
+echo "== an unknown codex tool fails closed =="
+out=$(printf '{"tool_name":"SomeFutureTool","tool_input":{}}' \
+      | ASK_GUARD_TTY=/dev/null timeout 5 ./tools/codex-guard 2>/dev/null)
+[ "$(printf '%s' "$out" | jq -r '.hookSpecificOutput.permissionDecision // "none"')" = deny ] \
+  && { printf '  \033[32mok\033[0m   unknown tool asks rather than slipping through\n'; pass=$((pass+1)); } \
+  || { printf '  \033[31mFAIL\033[0m unknown tool was not denied: %s\n' "$out"; fail=$((fail+1)); }
+
 echo
 printf 'passed %d, failed %d\n' "$pass" "$fail"
 [ "$fail" -eq 0 ]

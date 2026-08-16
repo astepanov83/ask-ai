@@ -1,0 +1,55 @@
+#!/bin/bash
+# PreToolUse guard for the codex tool of the `ask` shell function.
+#
+# Wired up by tools/codex.sh. The read-only rules and the y/N/a prompt are
+# shared with claude in guard-rules next door; only the two things codex does
+# its own way are here.
+#
+# The first is how yes is said. Codex's PreToolUse hook understands "no" and
+# nothing else - it rejects permissionDecision:allow and permissionDecision:ask
+# outright - so a command is permitted by printing nothing and exiting 0.
+# A denial must carry a non-empty reason or codex rejects that too.
+#
+# The second is which other tools exist. Codex has no Read, Grep or Glob: it
+# shells out for all of that, so is_readonly already covers it. The one other
+# tool seen is apply_patch, and it carries a patch rather than a path.
+
+set -uo pipefail
+
+. "$(cd "$(dirname "$0")" && pwd)/guard-rules"
+
+decide() {  # decide <allow|deny> <reason>
+  case "$1" in
+    allow) exit 0 ;;
+    *) jq -cn --arg r "$2" \
+         '{hookSpecificOutput:{hookEventName:"PreToolUse",permissionDecision:"deny",permissionDecisionReason:$r}}'
+       exit 0 ;;
+  esac
+}
+
+# Nothing here reads, so nothing here is silent. What matters is saying which
+# file is about to change, because the payload is a whole patch:
+#
+#   *** Begin Patch
+#   *** Add File: /tmp/x
+#   +hi
+#   *** End Patch
+guard_other_tool() {  # <tool name> <raw input>
+  local body files
+  body=$(printf '%s' "$2" | jq -r '.tool_input.command // empty')
+  files=$(printf '%s\n' "$body" \
+          | sed -n 's/^\*\*\* \(Add\|Update\|Delete\) File: /\1 /p' \
+          | tr '\n' '|' | sed 's/|$//; s/|/, /g')
+
+  if [ -n "$files" ]; then
+    GUARD_WHAT="$1 $files"
+  elif [ -n "$body" ]; then
+    # No file line to pull out. Show the start of it rather than a bare tool
+    # name, but capped - a long patch dumped over the prompt is not a question.
+    GUARD_WHAT="$1 $(printf '%s' "${body:0:200}" | tr '\n' ' ')"
+  else
+    GUARD_WHAT="$1"
+  fi
+}
+
+guard_main

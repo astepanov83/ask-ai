@@ -15,15 +15,20 @@ turn 2 · 3.1s · 13.1k in (12.6k cached) / 24 out · $0.0038 api-equivalent
 The second question remembers the first. No terminal UI, no session to manage:
 it prints an answer and gives you your prompt back.
 
-Which agent answers is up to you. One ships today, `claude`, and adding
-another is one file - see [Adding a tool](#adding-a-tool).
+Which agent answers is up to you. Two ship today, `claude` and `codex`, and
+adding another is one file - see [Adding a tool](#adding-a-tool).
+
+```bash
+ASK_TOOL=codex ask what disks do I have
+```
 
 ## Requirements
 
 - bash
 - whatever the tool you pick needs. The `claude` tool wants
-  [Claude Code](https://claude.com/claude-code) on your `PATH` and `jq`.
-  `ask.sh` itself needs neither.
+  [Claude Code](https://claude.com/claude-code) on your `PATH` and `jq`; the
+  `codex` tool wants [Codex CLI](https://developers.openai.com/codex/cli) and
+  `jq`. `ask.sh` itself needs neither.
 
 ## Install
 
@@ -50,10 +55,14 @@ ask -h             help
 Three variables steer it:
 
 ```bash
-ASK_TOOL=claude          # which tool answers
+ASK_TOOL=claude          # which tool answers - claude or codex
 ASK_MODEL=sonnet         # override that tool's default model
 ASK_TOOLS_DIR=~/my-tools # where tool files are loaded from
 ```
+
+The defaults are the cheap end of each: `haiku` for claude,
+`gpt-5.3-codex-spark` with reasoning effort forced to `low` for codex. Set
+`ASK_MODEL` when an answer is worth more than a second.
 
 An apostrophe on the command line opens a quote and bash waits for the closing
 one, so `ask what's this file` hangs at a `>` prompt. Quote it, or run `ask` on
@@ -98,16 +107,31 @@ A thread id also belongs to the tool that issued it, so changing `ASK_TOOL`
 half way through a terminal starts a new thread and says so:
 
 ```
-$ ASK_TOOL=other ask what disks do I have
-ask: tool is now other, asking on a new thread
+$ ASK_TOOL=codex ask what disks do I have
+ask: tool is now codex, asking on a new thread
+```
+
+The memory itself is the same idea either way, but the flag is not - claude
+resumes with an option, codex with a subcommand:
+
+```bash
+claude -p --output-format json ${ASK_SESSION:+--resume "$ASK_SESSION"} ...
+codex  exec --json ...          ${ASK_SESSION:+resume "$ASK_SESSION"} "$question"
 ```
 
 ## The confirmation prompt
 
-This is the `claude` tool's own safety net, not something `ask` imposes on
-every tool. Each tool wires up confirmation its own way, or not at all.
+This is a tool's own safety net, not something `ask` imposes on every tool.
+Each tool wires up confirmation its own way, or not at all. Both of the tools
+that ship do it, and they share the rules:
 
-Every command Claude Code wants to run goes through `tools/claude-guard`, a
+```
+tools/guard-rules      which commands are quiet, and the y/N/a prompt
+tools/claude-guard     how claude is told yes and no
+tools/codex-guard      how codex is told yes and no
+```
+
+Every command the agent wants to run goes through its guard, wired up as a
 `PreToolUse` hook. Commands that only look at the machine run silently.
 Anything else stops and asks:
 
@@ -136,16 +160,38 @@ Note also that your shell expands the command line before `ask` ever sees it,
 so `ask what is $(id -un)` runs `id` in your shell, outside the guard. The
 `ask>` prompt does no expansion.
 
+Codex has a sandbox of its own and the `codex` tool turns it off
+(`--dangerously-bypass-approvals-and-sandbox`), because the guard is the check
+here and a command you approved has to be able to run. It also passes
+`--ignore-rules`, so the `allow` entries codex recorded during your other work
+do not silently apply to questions asked from here.
+
+The two guards differ in one thing only, and it is worth knowing: claude's
+hook understands both answers, so `tools/claude-guard` replies in JSON either
+way. Codex's understands only *no* - it rejects an `allow` outright - so
+`tools/codex-guard` says yes by printing nothing and exiting 0:
+
+```bash
+# tools/claude-guard
+decide() { jq -cn --arg d "$1" --arg r "$2" '{...permissionDecision:$d...}'; exit 0; }
+
+# tools/codex-guard
+decide() { case "$1" in allow) exit 0 ;; *) jq -cn ... '{...permissionDecision:"deny"...}' ;; esac; exit 0; }
+```
+
 ## The report line
 
 ```
-turn 3 · 4.2s · 12.4k in (11.9k cached) / 86 out · $0.0041 api-equivalent
+turn 3 · 4.2s · 12.4k in (11.9k cached) / 86 out · $0.0041 api-equivalent   # claude
+turn 3 · 4.2s · 22.8k in (11k cached) / 224 out                             # codex
 ```
 
 `turn` counts your questions in this thread. The cached figure grows as the
 thread grows, which is the number to watch. The cost is what these calls would
 have cost on the API - if you are on a subscription, it is not money leaving
-your account, which is why it is labelled.
+your account, which is why it is labelled. Codex reports no cost at all, so
+its line has none rather than a made-up one; its output figure includes
+reasoning tokens, which you paid for but never see.
 
 ## Adding a tool
 
@@ -155,7 +201,10 @@ your account, which is why it is labelled.
 ```
 ask.sh                 the loop, the prompt, the thread, the spinner, the clock
 tools/claude.sh        the claude tool
+tools/codex.sh         the codex tool
 tools/claude-guard     a program claude.sh runs - no .sh, so it is not sourced
+tools/codex-guard      the same for codex
+tools/guard-rules      what the two guards share, sourced by both
 ```
 
 Everything in `tools/` ending in `.sh` is sourced as a tool definition, so a
@@ -203,6 +252,25 @@ _ask_claude_session() { jq -re '.session_id // empty' < "$1" 2>/dev/null; }
 _ask_claude_failed()  { jq -e  '.is_error == true'    < "$1" >/dev/null 2>&1; }
 ```
 
+The `codex` tool is the same size, and shows what the contract absorbs when an
+agent answers differently. Codex writes JSONL rather than one object, and a
+turn holds more than one message - it narrates, then answers - so the answer is
+the last of them:
+
+```bash
+_ask_codex_answer() {
+  jq -rn '[inputs | select(.item.type == "agent_message") | .item.text] | last // empty' \
+    < "$1" 2>/dev/null
+}
+_ask_codex_session() {
+  jq -rn '[inputs | select(.type == "thread.started") | .thread_id] | first // empty' \
+    < "$1" 2>/dev/null
+}
+```
+
+It leaves out `_ask_codex_failed` entirely: codex has no equivalent of
+`is_error`, and its exit code already says enough.
+
 To keep a tool outside this repo, point `ASK_TOOLS_DIR` at your own folder, or
 load both:
 
@@ -214,21 +282,29 @@ _ask_load_tools ~/my-tools
 ## Tests
 
 ```bash
-./test-ask.sh      # 96 assertions
-./test-guard.sh    # 54 assertions
+./test-ask.sh      # 128 assertions
+./test-guard.sh    # 61 assertions
 ```
 
 Both run against fakes, so they cost nothing and touch no network.
 `test-guard.sh` includes every bypass found so far, so a fix cannot quietly
-regress. `test-ask.sh` also loads `test-tools/fake.sh`, a second tool that
-exists only to prove `ask.sh` stays tool-free: it uses no `jq` and no external
-command at all, and needs no changes to `ask.sh` to work.
+regress. The read-only rules are tested once, through `claude-guard`, because
+there is only one copy of them; what each wrapper is tested for on its own is
+the thing it does differently, which is how it says yes.
+
+`test-ask.sh` also loads `test-tools/fake.sh`, a third tool that exists only to
+prove `ask.sh` stays tool-free: it uses no `jq` and no external command at all,
+and needs no changes to `ask.sh` to work.
 
 ## Notes
 
-- Slash commands are disabled (`--disable-slash-commands`), so `ask /foo` is
-  read as a question rather than starting a skill.
-- MCP servers are skipped (`--strict-mcp-config`) to keep startup quick.
-- The claude tool's model is `haiku`. Set `ASK_MODEL` for better answers.
+- MCP servers are skipped on both tools (`--strict-mcp-config`, `-c
+  mcp_servers={}`) to keep startup quick.
+- Slash commands are disabled on claude (`--disable-slash-commands`), so
+  `ask /foo` is read as a question rather than starting a skill.
 - Answers are told to re-run commands rather than reuse output they have
-  already seen, so a follow-up describes the machine as it is now.
+  already seen, so a follow-up describes the machine as it is now. Claude gets
+  that as `--append-system-prompt`; codex has no such flag, so it goes in front
+  of the question and is resent with every follow-up.
+- Codex writes `Reading additional input from stdin...` to stderr on every run
+  whatever you do. The codex tool drops that one line and shows you the rest.

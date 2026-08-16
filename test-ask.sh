@@ -336,6 +336,110 @@ contains "-s still prints the thread" "fake-1" "$OUT"
 contains "-s names the tool" "fake" "$OUT"
 check "-s succeeds without a show function" "0" "$RC"
 
+echo "== codex answers from its jsonl =="
+# The fake codex. Unlike claude it prints several objects per question, and
+# more than one of them can be an agent_message.
+CARGS="$TMP/codex-args"
+CBODY="$TMP/codex-body"
+codex() {
+  printf '%s\n' "$*" > "$CARGS"
+  echo x >> "$TMP/codex-calls"
+  printf 'Reading additional input from stdin...\n' >&2   # said on every run
+  [ -s "$TMP/codex-err" ] && cat "$TMP/codex-err" >&2
+  cat "$CBODY"
+  return "$(cat "$TMP/codex-rc" 2>/dev/null || echo 0)"
+}
+jsonl() { # jsonl <thread id> <answer text>
+  cat > "$CBODY" <<EOF
+{"type":"thread.started","thread_id":"$1"}
+{"type":"item.completed","item":{"id":"item_0","type":"error","message":"\`--dangerously-bypass-hook-trust\` is enabled."}}
+{"type":"turn.started"}
+{"type":"item.completed","item":{"id":"item_1","type":"agent_message","text":"I'll check that and report back."}}
+{"type":"item.completed","item":{"id":"item_2","type":"agent_message","text":"$2"}}
+{"type":"turn.completed","usage":{"input_tokens":22766,"cached_input_tokens":11008,"cache_write_input_tokens":0,"output_tokens":165,"reasoning_output_tokens":59}}
+EOF
+  echo 0 > "$TMP/codex-rc"
+}
+
+reset_state; ASK_TOOL=codex; ASK_SESSION_TOOL=codex
+jsonl "01a0-x" "three disks"
+run what disks do I have
+check "the answer is the last agent_message" "three disks" "$OUT"
+missing "the narration before it is dropped" "report back" "$OUT"
+missing "so is the hook-trust warning" "hook-trust" "$OUT"
+check "thread id comes from thread.started" "01a0-x" "$ASK_SESSION"
+check "turn counter starts at 1" "1" "$ASK_TURN"
+
+echo "== the style text goes in front of the question =="
+args=$(cat "$CARGS")
+contains "codex is given _ask_style" "Answer in one short sentence" "$args"
+contains "and the question after it" "what disks do I have" "$args"
+
+echo "== the flags =="
+contains "the small model by default" "gpt-5.3-codex-spark" "$args"
+contains "thinking kept low"    "model_reasoning_effort" "$args"
+contains "mcp servers skipped"  "mcp_servers" "$args"
+contains "stale rules ignored"  "--ignore-rules" "$args"
+contains "runs outside a repo"  "--skip-git-repo-check" "$args"
+contains "the guard is wired up" "codex-guard" "$args"
+contains "and trusted for this run" "--dangerously-bypass-hook-trust" "$args"
+missing "no --resume, codex has no such flag" "--resume" "$args"
+ASK_MODEL=gpt-5.5
+run again
+contains "ASK_MODEL wins" "gpt-5.5" "$(cat "$CARGS")"
+unset ASK_MODEL
+
+echo "== resume is a subcommand, and comes after the flags =="
+jsonl "01a0-x" "two are empty"
+run which of them are empty
+args=$(cat "$CARGS")
+case "$args" in
+  *--dangerously-bypass-approvals-and-sandbox*"resume 01a0-x"*)
+    ok "resume 01a0-x sits after the flags" ;;
+  *) bad "resume 01a0-x sits after the flags" "$args" ;;
+esac
+check "answer" "two are empty" "$OUT"
+
+echo "== a multi-line answer survives =="
+reset_state; ASK_TOOL=codex; ASK_SESSION_TOOL=codex
+jsonl "01a0-y" "nvme0n1 3.6T,\nnvme1n1 3.5T"
+run list them
+check "both lines printed" "nvme0n1 3.6T,
+nvme1n1 3.5T" "$OUT"
+
+echo "== codex's stderr chatter is not shown, real errors are =="
+reset_state; ASK_TOOL=codex; ASK_SESSION_TOOL=codex
+jsonl "01a0-z" "fine"
+: > "$TMP/codex-err"
+run hello
+check "the stdin notice is filtered out" "" "$ERR"
+printf 'error: something actually broke\n' > "$TMP/codex-err"
+run hello
+contains "a real error still reaches you" "actually broke" "$ERR"
+missing "without the noise beside it" "additional input" "$ERR"
+: > "$TMP/codex-err"
+
+echo "== the codex report line =="
+line=$(_ask_codex_report "$CBODY" 3 4231)
+contains "turn"     "turn 3"      "$line"
+contains "duration" "4.2s"        "$line"
+contains "input"    "22.8k in"    "$line"
+contains "cached"   "11k cached"  "$line"
+contains "output includes reasoning" "224 out" "$line"
+missing "no cost, because codex reports none" "$" "$line"
+printf 'not jsonl\n' > "$TMP/junk2"
+check "no report from unreadable output" "" "$(_ask_codex_report "$TMP/junk2" 1 100)"
+
+echo "== codex has no failure flag, so its exit code is the word =="
+reset_state; ASK_TOOL=codex; ASK_SESSION_TOOL=codex
+ASK_SESSION="01a0-gone"; ASK_TURN=3
+: > "$CBODY"; echo 1 > "$TMP/codex-rc"      # what a dead thread looks like
+: > "$TMP/codex-calls"
+run hello
+check "asked again on a new thread" "2" "$(wc -l < "$TMP/codex-calls")"
+contains "and said so" "new thread" "$ERR"
+echo 0 > "$TMP/codex-rc"
+
 echo "== nothing is tied to one machine =="
 # $HOME is expanded here, but written as $HOME in the files themselves, so a
 # match means a real hardcoded path.
@@ -347,6 +451,8 @@ echo "== no tool logic left in ask.sh =="
 # help text. What must not come back is any of its flags or JSON fields.
 hits=$(grep -n -- '--resume\|--output-format\|--append-system-prompt\|--settings\|--strict-mcp-config\|--disable-slash-commands\|session_id\|is_error\|\.result\|haiku\|jq ' ask.sh)
 check "no claude flags or json fields in ask.sh" "" "$hits"
+hits=$(grep -n -- 'codex\|--ignore-rules\|--skip-git-repo-check\|--dangerously\|thread_id\|agent_message\|turn\.completed' ask.sh)
+check "and none of codex's either" "" "$hits"
 
 echo
 printf 'passed %d, failed %d\n' "$pass" "$fail"

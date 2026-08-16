@@ -145,19 +145,22 @@ guard_ask() {  # <what to show>
   term="${ASK_GUARD_TTY:-}"
   [ -n "$term" ] || term=$(resolve_tty) || decide deny "no terminal available to confirm: $GUARD_TOOL"
 
+  # Appended, not written: on a terminal the two are the same, but it means a
+  # test can point ASK_GUARD_TTY at a plain file and still read the prompt
+  # afterwards instead of finding only the last thing written.
   {
     printf '\n\033[33m[ask] wants to run:\033[0m\n  %s\n' "$what"
     printf 'Allow? [y/N/a=all] '
-  } > "$term"
+  } >> "$term"
 
   # One keypress, no Enter needed. Enter on its own, or anything that is not y,
   # means no. The reply is echoed back so the terminal shows what was pressed.
   reply=""
   if ! read -r -s -n 1 -t "${ASK_GUARD_TIMEOUT:-240}" reply < "$term"; then
-    printf '\n' > "$term"
+    printf '\n' >> "$term"
     decide deny "no answer from terminal"
   fi
-  printf '%s\n' "$reply" > "$term"
+  printf '%s\n' "$reply" >> "$term"
   case "$reply" in
     [yY]) decide allow "confirmed by user" ;;
     [aA]) [ -n "$allow_all" ] && : > "$allow_all" 2>/dev/null
