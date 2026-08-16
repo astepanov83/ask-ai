@@ -287,7 +287,7 @@ _ask_load_tools ~/my-tools
 ## Tests
 
 ```bash
-./test-ask.sh      # 130 assertions
+./test-ask.sh      # 133 assertions
 ./test-guard.sh    # 67 assertions
 ```
 
@@ -312,6 +312,7 @@ and needs no changes to `ask.sh` to work.
   that as `--append-system-prompt`; codex has no such flag, so it goes in front
   of the question and is resent with every follow-up.
 - Codex writes `Reading additional input from stdin...` to stderr on every run,
-  and logs anything you turned down at the guard there too, after the answer
-  has already printed. The codex tool drops both. Anything codex means for you
-  to read carries no timestamp and still gets through.
+  and its tracing log goes there too - which is where a command you turned down
+  at the guard ends up, quoted back in full after the answer has printed. The
+  codex tool runs it with `RUST_LOG=off` and filters what is left. Anything
+  codex means for you to read starts with `Error:` and still gets through.

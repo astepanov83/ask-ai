@@ -426,6 +426,32 @@ EOF
 run hello
 check "a declined command is not reported back at you" "" "$ERR"
 
+# And the record is not a line. Codex quotes the command back, so a declined
+# awk script carries on for a dozen lines with no timestamp on any of them.
+cat > "$TMP/codex-err" <<'EOF'
+2026-08-16T16:23:04.336619Z ERROR codex_core::tools::router: error=Command blocked by PreToolUse hook: declined by user. Command: find . -maxdepth 1 -type f -printf '%s\n' | awk '
+function bucket(s) {
+  if (s < 1024) return "<1KB";
+  else return "10MB+";
+}
+{c[bucket($1)]++}
+'
+EOF
+run hello
+check "nor is the rest of the command it quoted back" "" "$ERR"
+
+# A real failure after one of those records still gets through. It is the
+# Error: that ends the skip, not a timestamp, because real ones have none.
+cat > "$TMP/codex-err" <<'EOF'
+2026-08-16T16:23:04.336619Z ERROR codex_core::tools::router: error=Command blocked by hook. Command: awk '
+  print "still part of the log"
+'
+Error: thread/resume: no rollout found for thread id 01a0-x
+EOF
+run hello
+contains "a real failure after one still gets through" "no rollout found" "$ERR"
+missing "and the log before it does not" "still part of the log" "$ERR"
+
 # A real one has no timestamp on it. That is the whole difference.
 printf 'Error: thread/resume: no rollout found for thread id 01a0-x\n' > "$TMP/codex-err"
 run hello

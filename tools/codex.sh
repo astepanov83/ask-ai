@@ -27,20 +27,38 @@ _ask_codex_toml() {  # <string>
   printf '%s' "$s"
 }
 
-# Two kinds of chatter codex writes to stderr whatever happens:
+# Codex writes two kinds of chatter to stderr. The first it says on every
+# single run:
 #
 #   Reading additional input from stdin...
-#   2026-08-16T16:23:04.336619Z ERROR codex_core::tools::router: error=Command
-#     blocked by PreToolUse hook: declined by user. Command: find . ...
 #
-# It says the first on every single run. The second is its tracing log, and
-# that is where a command you turned down at the guard's prompt ends up - you
-# answered that question yourself a moment earlier, so printing it again after
-# the answer is noise, and it repeats the whole command while it is at it.
+# The second is its tracing log, and that is where a command you turned down
+# at the guard's prompt ends up. You answered that question yourself a moment
+# earlier, so printing it back after the answer is noise. RUST_LOG=off on the
+# call stops it at the source; this is the backstop if that ever stops working.
 #
-# Anything codex means for you to read has no timestamp on it and still gets
-# through: "Error: thread/resume: ... no rollout found for thread id".
-_ask_codex_noise='^Reading additional input from stdin\.\.\.$|^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:.]+Z +(ERROR|WARN|INFO|DEBUG|TRACE) '
+# The catch is that a record is not a line. It quotes the command back, and a
+# command can have newlines in it, so only the first line carries a timestamp:
+#
+#   2026-08-16T16:23:04Z ERROR codex_core::tools::router: error=Command blocked
+#   by PreToolUse hook: declined by user. Command: find . | awk '
+#   function bucket(s) {          <- no timestamp, still part of the record
+#   ...
+#
+# So a timestamp starts a record and everything after it belongs to that record
+# until the next one. Anything codex means for you to read starts with Error:
+# and ends the skip - "Error: thread/resume: ... no rollout found".
+_ask_codex_clean_err() {  # <raw stderr file>
+  awk '
+    /^Reading additional input from stdin\.\.\.$/ { next }
+    /^[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[0-9:.]+Z +(ERROR|WARN|INFO|DEBUG|TRACE) / {
+      skip = 1; next
+    }
+    /^[Ee]rror: / { skip = 0 }
+    skip { next }
+    { print }
+  ' "$1" 2>/dev/null
+}
 
 _ask_codex_call() {  # <out file> <err file> <question>
   local out=$1 err=$2 question=$3 hook rc
@@ -61,7 +79,9 @@ _ask_codex_call() {  # <out file> <err file> <question>
   # command approved at the prompt has to be able to actually run. --ignore-rules
   # drops ~/.codex/rules, which was recorded during other work and has no
   # business auto-allowing anything asked from here.
-  codex exec --json \
+  # RUST_LOG=off silences codex's tracing log, which defaults to codex_core=info
+  # and lands on stderr. See the note above _ask_codex_noise for why.
+  RUST_LOG=off codex exec --json \
     --model "${ASK_MODEL:-$_ask_codex_model}" \
     -c model_reasoning_effort='"low"' \
     -c mcp_servers='{}' \
@@ -76,7 +96,7 @@ _ask_codex_call() {  # <out file> <err file> <question>
 $question" > "$out" 2> "$out.err" < /dev/null
   rc=$?
 
-  grep -Ev "$_ask_codex_noise" "$out.err" > "$err" 2>/dev/null
+  _ask_codex_clean_err "$out.err" > "$err"
   rm -f "$out.err"
   return $rc
 }
