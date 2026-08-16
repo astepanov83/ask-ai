@@ -417,6 +417,19 @@ printf 'error: something actually broke\n' > "$TMP/codex-err"
 run hello
 contains "a real error still reaches you" "actually broke" "$ERR"
 missing "without the noise beside it" "additional input" "$ERR"
+
+# What you turned down at the prompt gets logged by codex after the answer has
+# already printed. You answered that question yourself; you do not need it back.
+cat > "$TMP/codex-err" <<'EOF'
+2026-08-16T16:23:04.336619Z ERROR codex_core::tools::router: error=Command blocked by PreToolUse hook: declined by user. Command: find . -maxdepth 1
+EOF
+run hello
+check "a declined command is not reported back at you" "" "$ERR"
+
+# A real one has no timestamp on it. That is the whole difference.
+printf 'Error: thread/resume: no rollout found for thread id 01a0-x\n' > "$TMP/codex-err"
+run hello
+contains "but a real failure is not swallowed with it" "no rollout found" "$ERR"
 : > "$TMP/codex-err"
 
 echo "== the codex report line =="

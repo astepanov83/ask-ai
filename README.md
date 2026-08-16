@@ -306,5 +306,7 @@ and needs no changes to `ask.sh` to work.
   already seen, so a follow-up describes the machine as it is now. Claude gets
   that as `--append-system-prompt`; codex has no such flag, so it goes in front
   of the question and is resent with every follow-up.
-- Codex writes `Reading additional input from stdin...` to stderr on every run
-  whatever you do. The codex tool drops that one line and shows you the rest.
+- Codex writes `Reading additional input from stdin...` to stderr on every run,
+  and logs anything you turned down at the guard there too, after the answer
+  has already printed. The codex tool drops both. Anything codex means for you
+  to read carries no timestamp and still gets through.

@@ -27,9 +27,20 @@ _ask_codex_toml() {  # <string>
   printf '%s' "$s"
 }
 
-# Lines codex writes to stderr on every run whatever happens. Anything else it
-# says there is a real error and still reaches you.
-_ask_codex_noise='Reading additional input from stdin...'
+# Two kinds of chatter codex writes to stderr whatever happens:
+#
+#   Reading additional input from stdin...
+#   2026-08-16T16:23:04.336619Z ERROR codex_core::tools::router: error=Command
+#     blocked by PreToolUse hook: declined by user. Command: find . ...
+#
+# It says the first on every single run. The second is its tracing log, and
+# that is where a command you turned down at the guard's prompt ends up - you
+# answered that question yourself a moment earlier, so printing it again after
+# the answer is noise, and it repeats the whole command while it is at it.
+#
+# Anything codex means for you to read has no timestamp on it and still gets
+# through: "Error: thread/resume: ... no rollout found for thread id".
+_ask_codex_noise='^Reading additional input from stdin\.\.\.$|^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:.]+Z +(ERROR|WARN|INFO|DEBUG|TRACE) '
 
 _ask_codex_call() {  # <out file> <err file> <question>
   local out=$1 err=$2 question=$3 hook rc
@@ -65,7 +76,7 @@ _ask_codex_call() {  # <out file> <err file> <question>
 $question" > "$out" 2> "$out.err" < /dev/null
   rc=$?
 
-  grep -vxF "$_ask_codex_noise" "$out.err" > "$err" 2>/dev/null
+  grep -Ev "$_ask_codex_noise" "$out.err" > "$err" 2>/dev/null
   rm -f "$out.err"
   return $rc
 }
