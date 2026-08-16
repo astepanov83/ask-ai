@@ -38,8 +38,8 @@ echo '[ -f "$HOME/a/ask-ai/ask.sh" ] && . "$HOME/a/ask-ai/ask.sh"' >> ~/.bashrc
 source ~/.bashrc
 ```
 
-The folder can live anywhere - `ask.sh` finds its own directory and points the
-hook at the `guard.sh` next to it.
+The folder can live anywhere - `ask.sh` finds its own directory, and each tool
+points its hook at the guard next to it.
 
 ## Usage
 
@@ -126,7 +126,7 @@ Each tool wires up confirmation its own way, or not at all. Both of the tools
 that ship do it, and they share the rules:
 
 ```
-tools/guard-rules      which commands are quiet, and the y/N/a prompt
+tools/guard-rules      which commands are quiet, and the y/n/a prompt
 tools/claude-guard     how claude is told yes and no
 tools/codex-guard      how codex is told yes and no
 ```
@@ -138,12 +138,17 @@ Anything else stops and asks:
 ```
 [ask] wants to run:
   python3 generate_chart.py
-Allow? [y/N/a=all]
+Allow? [y/n/a=all]
 ```
 
-One keypress, no Enter. `y` allows that command, `a` allows everything until
-the current question finishes, anything else says no. `a` is cleared before
-every new question, so it cannot leak into the next one.
+One keypress, no Enter. `y` allows that command, `n` says no, `a` allows
+everything until the current question finishes. `a` is cleared before every new
+question, so it cannot leak into the next one.
+
+**Only those three keys are answers.** Anything else - a space, Enter, an arrow
+key - asks again rather than being taken as no, because a slip of the finger
+should cost you a keypress and not the command you meant to allow. A terminal
+that keeps sending something unrecognised gives up after five tries and denies.
 
 The rule is deny by default: a command is silent only if every part of it is on
 the read-only list. `ls`, `df`, `git log`, `grep`, `lsblk` and friends run
@@ -282,8 +287,8 @@ _ask_load_tools ~/my-tools
 ## Tests
 
 ```bash
-./test-ask.sh      # 128 assertions
-./test-guard.sh    # 61 assertions
+./test-ask.sh      # 130 assertions
+./test-guard.sh    # 67 assertions
 ```
 
 Both run against fakes, so they cost nothing and touch no network.

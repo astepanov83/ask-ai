@@ -104,8 +104,8 @@ ask - ask a coding agent a question, get one short answer
   ask -i             open the current thread in the tool's own interface
   ask -s             show the thread id and where its transcript lives
 
-At a confirmation prompt: y allows once, a allows everything until that
-question finishes, anything else says no.
+At a confirmation prompt: y allows once, n says no, a allows everything until
+that question finishes. Any other key asks again - it is not an answer.
   ask -h             this help
 
 The thread lives in this terminal only and ends when you close it.

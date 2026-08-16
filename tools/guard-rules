@@ -4,7 +4,7 @@
 # No .sh on the name, so _ask_load_tools never sources this as a tool.
 #
 # Everything here is the part that must not differ between agents: which
-# commands are quiet enough to run unannounced, and the y/N/a prompt itself.
+# commands are quiet enough to run unannounced, and the y/n/a prompt itself.
 # What differs is only how each agent is told yes or no, so a wrapper supplies
 # two functions and then calls guard_main:
 #
@@ -128,7 +128,7 @@ resolve_tty() {
 # Print what is about to happen and wait for one keypress. Never returns:
 # every path through it ends in decide, which exits.
 guard_ask() {  # <what to show>
-  local what="$1" allow_all term reply flag
+  local what="$1" allow_all term reply flag esc tries=0
 
   # You already said "allow everything" for this question.
   allow_all="${ASK_ALLOW_ALL:-}"
@@ -150,23 +150,51 @@ guard_ask() {  # <what to show>
   # afterwards instead of finding only the last thing written.
   {
     printf '\n\033[33m[ask] wants to run:\033[0m\n  %s\n' "$what"
-    printf 'Allow? [y/N/a=all] '
+    printf 'Allow? [y/n/a=all] '
   } >> "$term"
 
-  # One keypress, no Enter needed. Enter on its own, or anything that is not y,
-  # means no. The reply is echoed back so the terminal shows what was pressed.
-  reply=""
-  if ! read -r -s -n 1 -t "${ASK_GUARD_TIMEOUT:-240}" reply < "$term"; then
-    printf '\n' >> "$term"
-    decide deny "no answer from terminal"
-  fi
-  printf '%s\n' "$reply" >> "$term"
-  case "$reply" in
-    [yY]) decide allow "confirmed by user" ;;
-    [aA]) [ -n "$allow_all" ] && : > "$allow_all" 2>/dev/null
-          decide allow "confirmed by user for the rest of this question" ;;
-    *)    decide deny  "declined by user" ;;
-  esac
+  # Opened once. Reopening per keypress would restart a regular file from the
+  # top every time, which only a test would notice, but it is the wrong shape.
+  exec 3< "$term" 2>/dev/null || decide deny "cannot read from the terminal"
+
+  # One keypress, no Enter needed - but only y, n and a are answers. Anything
+  # else is a slip, and a slip must not be read as a decision: it asks again.
+  # The key is echoed as the letter it meant, so the terminal shows the answer
+  # rather than whatever byte arrived.
+  while :; do
+    reply=""
+    if ! read -r -s -n 1 -t "${ASK_GUARD_TIMEOUT:-240}" -u 3 reply; then
+      printf '\n' >> "$term"
+      decide deny "no answer from terminal"
+    fi
+    case "$reply" in
+      [yY]) printf 'y\n' >> "$term"; decide allow "confirmed by user" ;;
+      [nN]) printf 'n\n' >> "$term"; decide deny  "declined by user"  ;;
+      [aA]) printf 'a\n' >> "$term"
+            [ -n "$allow_all" ] && : > "$allow_all" 2>/dev/null
+            decide allow "confirmed by user for the rest of this question" ;;
+    esac
+
+    # An arrow or function key arrives as ESC [ ... with a final byte in @-~.
+    # Swallow exactly that much, so one slip asks one more time rather than
+    # three - and so a y pressed straight after it is still your answer.
+    if [ "$reply" = $'\033' ] && read -r -s -n 1 -t 0.05 -u 3 esc; then
+      case "$esc" in
+        '['|'O') while read -r -s -n 1 -t 0.05 -u 3 esc; do
+                   case "$esc" in [@-~]) break ;; esac
+                 done ;;
+      esac
+    fi
+
+    # Not forever. A terminal sending something we never recognise would
+    # otherwise hold the question open until the read timeout, every time.
+    tries=$((tries + 1))
+    if [ "$tries" -ge "${ASK_GUARD_TRIES:-5}" ]; then
+      printf '\n' >> "$term"
+      decide deny "no clear answer from terminal"
+    fi
+    printf '\nPress y, n or a. Allow? [y/n/a=all] ' >> "$term"
+  done
 }
 
 # ---------- the whole flow ----------

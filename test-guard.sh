@@ -129,6 +129,31 @@ else
   printf '  \033[31mFAIL\033[0m y from a raw terminal: want allow got %s\n' "$got"; fail=$((fail+1))
 fi
 
+echo "== only y, n and a are answers =="
+# A stray key must not be read as a decision. Anything else asks again, so a
+# slip costs you a keypress rather than the command you meant to allow.
+# Keys are fed through a pty, because that is the only place a raw read works.
+keys() { # keys <what to press> -> the decision
+  printf '{"tool_name":"Bash","tool_input":{"command":"rm -rf /tmp/x"}}' > "$TMP/in.json"
+  cat > "$TMP/keys.sh" <<EOF
+ASK_GUARD_TIMEOUT=3 ASK_GUARD_TRIES=4 setsid bash -c '$PWD/tools/claude-guard < $TMP/in.json > $TMP/out.json'
+EOF
+  printf '%s' "$1" | script -qec "bash $TMP/keys.sh" /dev/null >/dev/null 2>&1
+  jq -r '.hookSpecificOutput.permissionDecisionReason // "none"' "$TMP/out.json" 2>/dev/null
+}
+wantkey() { # wantkey <label> <keys> <expected reason>
+  local got; got=$(keys "$2")
+  if [ "$got" = "$3" ]; then printf '  \033[32mok\033[0m   %-34s %s\n' "$1" "$got"; pass=$((pass+1))
+  else printf '  \033[31mFAIL\033[0m %-34s want [%s] got [%s]\n' "$1" "$3" "$got"; fail=$((fail+1)); fi
+}
+
+wantkey "y allows"              'y'    "confirmed by user"
+wantkey "n declines, explicitly" 'n'   "declined by user"
+wantkey "space asks again, then y" ' y' "confirmed by user"
+wantkey "enter asks again, then n" $'\r''n' "declined by user"
+wantkey "an arrow key is one slip, not three" $'\033[A''y' "confirmed by user"
+wantkey "keys we never recognise give up" '     ' "no clear answer from terminal"
+
 echo "== a means allow everything until the question ends =="
 export ASK_ALLOW_ALL="$TMP/allow-all"
 rm -f "$ASK_ALLOW_ALL"
@@ -211,7 +236,8 @@ case "$shown" in *"+hi"*) printf '  \033[31mFAIL\033[0m the whole patch was dump
 echo "== an unparseable patch still asks, and is capped =="
 printf '{"tool_name":"apply_patch","tool_input":{"command":"%s"}}' "$(printf 'x%.0s' {1..500})" \
   > "$TMP/big.json"
-ASK_GUARD_TTY="$TMP/big-shown" timeout 5 ./tools/codex-guard < "$TMP/big.json" >/dev/null 2>&1
+# One try, so what lands in the file is one prompt and nothing else.
+ASK_GUARD_TRIES=1 ASK_GUARD_TTY="$TMP/big-shown" timeout 5 ./tools/codex-guard < "$TMP/big.json" >/dev/null 2>&1
 n=$(wc -c < "$TMP/big-shown" 2>/dev/null || echo 0)
 [ "$n" -gt 0 ] && [ "$n" -lt 400 ] \
   && { printf '  \033[32mok\033[0m   asked, and the prompt stayed short (%s bytes)\n' "$n"; pass=$((pass+1)); } \
