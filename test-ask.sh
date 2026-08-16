@@ -8,6 +8,7 @@
 
 cd "$(dirname "$0")" || exit 1
 source ./ask.sh
+_ask_load_tools ./test-tools    # adds the fake tool, without shipping it
 
 TMP=$(mktemp -d) || exit 1
 trap 'rm -rf "$TMP"' EXIT
@@ -53,7 +54,10 @@ run() { ask "$@" > "$TMP/o" 2> "$TMP/e" < /dev/null; RC=$?; OUT=$(cat "$TMP/o");
 runin() { local in=$1; shift
   ask "$@" > "$TMP/o" 2> "$TMP/e" < <(printf '%s' "$in")
   RC=$?; OUT=$(cat "$TMP/o"); ERR=$(cat "$TMP/e"); }
-reset_state() { ASK_SESSION=""; ASK_TURN=0; }
+# ASK_SESSION_TOOL is set to claude, not cleared: a test that assigns
+# ASK_SESSION by hand is standing in for a thread claude gave us, and a thread
+# with no tool against it would look like a tool switch.
+reset_state() { ASK_SESSION=""; ASK_SESSION_TOOL=claude; ASK_TURN=0; ASK_TOOL=claude; }
 
 echo "== first question starts a fresh thread =="
 reset_state
@@ -99,7 +103,7 @@ check "stdout is only the answer" "answer text" "$OUT"
 check "nothing on stderr when it is not a terminal" "" "$ERR"
 
 echo "== the report line =="
-line=$(_ask_report "$(cat "$BODY")" 3)
+line=$(_ask_claude_report "$BODY" 3 4231)
 contains "turn"     "turn 3"   "$line"
 contains "duration" "4.2s"     "$line"
 contains "input"    "12.4k in" "$line"
@@ -107,7 +111,12 @@ contains "cached"   "11.9k cached" "$line"
 contains "output"   "86 out"   "$line"
 contains "cost"     "0.0041"   "$line"
 contains "cost is labelled" "api-equivalent" "$line"
-line=$(_ask_report "not json" 1)
+# The time is ask.sh's stopwatch, not the tool's own figure, so every tool
+# reports the same thing. $BODY still says duration_ms 4231 here.
+line=$(_ask_claude_report "$BODY" 3 9000)
+contains "duration comes from ask.sh, not the json" "9s" "$line"
+printf 'not json\n' > "$TMP/junk"
+line=$(_ask_claude_report "$TMP/junk" 1 100)
 check "no report from unreadable output" "" "$line"
 
 echo "== allow-everything does not outlive the question =="
@@ -247,11 +256,97 @@ contains "-s prints the turn" "turn 2" "$OUT"
 run -i
 contains "-i needs a real claude" "" "$OUT$ERR"
 
+echo "== a second tool needs no changes to ask.sh =="
+# test-tools/fake.sh was loaded at the top. Nothing below touches claude.
+export ASK_FAKE_LOG="$TMP/fake"
+reset_state
+ASK_TOOL=fake
+: > "$TMP/calls"
+run what disks do I have
+check "the fake tool answered" "a fake answer" "$OUT"
+check "claude was not called" "0" "$(wc -l < "$TMP/calls")"
+contains "the question reached it" "question=what disks do I have" "$(cat "$TMP/fake")"
+check "its session id was picked up" "fake-1" "$ASK_SESSION"
+check "the thread is marked as the fake tool's" "fake" "$ASK_SESSION_TOOL"
+check "turn counter works the same" "1" "$ASK_TURN"
+check "succeeds" "0" "$RC"
+run and a follow up
+contains "the thread is handed back to it" "resume=fake-1" "$(cat "$TMP/fake")"
+check "turn counter advances" "2" "$ASK_TURN"
+
+echo "== ask.sh calls no jq of its own =="
+# Shadow jq. If ask.sh still read any answer itself, this would record a call.
+: > "$TMP/jq-calls"
+jq() { echo x >> "$TMP/jq-calls"; return 127; }
+reset_state
+ASK_TOOL=fake
+run a question with no jq anywhere
+check "answered anyway" "a fake answer" "$OUT"
+check "jq was never called" "0" "$(wc -l < "$TMP/jq-calls")"
+unset -f jq
+
+echo "== the shared style text reaches every tool =="
+reset_state
+ASK_TOOL=fake
+run hello
+contains "the tool is given _ask_style" "style=Answer in one short sentence" "$(cat "$TMP/fake")"
+
+echo "== ASK_MODEL overrides the tool's default =="
+reset_state
+ASK_TOOL=fake
+run hello
+contains "the tool's own default is used" "model=pretend" "$(cat "$TMP/fake")"
+ASK_MODEL=something-else
+run hello
+contains "ASK_MODEL wins" "model=something-else" "$(cat "$TMP/fake")"
+unset ASK_MODEL
+
+echo "== switching tools starts a new thread =="
+reset_state
+ASK_TOOL=fake
+run first
+check "thread belongs to fake" "fake-1" "$ASK_SESSION"
+ASK_TOOL=claude
+json "sess-after" "back on claude"
+run second
+contains "says why the thread restarted" "tool is now claude" "$ERR"
+missing "no --resume with the other tool's id" "--resume" "$(cat "$ARGS")"
+check "new thread from the new tool" "sess-after" "$ASK_SESSION"
+check "and it is marked as claude's" "claude" "$ASK_SESSION_TOOL"
+check "turn counter restarted" "1" "$ASK_TURN"
+
+echo "== a tool that is not there says so =="
+reset_state
+ASK_TOOL=nosuchtool
+: > "$TMP/calls"
+run hello
+contains "names the missing tool" "no tool called nosuchtool" "$ERR"
+check "nothing was called" "0" "$(wc -l < "$TMP/calls")"
+[ "$RC" -ne 0 ] && ok "returns non-zero" || bad "returns non-zero" "got rc=$RC"
+
+echo "== optional parts of the contract are optional =="
+reset_state
+ASK_TOOL=fake
+run hello                       # gives the fake tool a thread to show
+run -i
+contains "-i explains what is missing" "fake has no interactive mode" "$ERR"
+[ "$RC" -ne 0 ] && ok "-i returns non-zero" || bad "-i returns non-zero" "got rc=$RC"
+run -s
+contains "-s still prints the thread" "fake-1" "$OUT"
+contains "-s names the tool" "fake" "$OUT"
+check "-s succeeds without a show function" "0" "$RC"
+
 echo "== nothing is tied to one machine =="
 # $HOME is expanded here, but written as $HOME in the files themselves, so a
 # match means a real hardcoded path.
-hits=$(grep -rln "$HOME" ask.sh guard.sh test-ask.sh test-guard.sh 2>/dev/null)
+hits=$(grep -rln "$HOME" ask.sh tools/*.sh test-tools/*.sh test-ask.sh test-guard.sh 2>/dev/null)
 check "no absolute home path in any file" "" "$hits"
+
+echo "== no tool logic left in ask.sh =="
+# claude is still named twice, as the default value of ASK_TOOL and in the
+# help text. What must not come back is any of its flags or JSON fields.
+hits=$(grep -n -- '--resume\|--output-format\|--append-system-prompt\|--settings\|--strict-mcp-config\|--disable-slash-commands\|session_id\|is_error\|\.result\|haiku\|jq ' ask.sh)
+check "no claude flags or json fields in ask.sh" "" "$hits"
 
 echo
 printf 'passed %d, failed %d\n' "$pass" "$fail"

@@ -1,49 +1,88 @@
-# ask - one-shot questions to Claude Code from the shell.
+# ask - one-shot questions to a coding agent from the shell.
 #
 #   ask what disks do I have
 #   ask which of them are empty        <- remembers the previous question
 #
-# Memory is a real Claude Code session. Its id lives in a shell variable, so
-# each terminal has its own thread and closing the tab ends it. Anything that
-# is not a read-only command is confirmed with y/N by the guard hook in
-# ~/.config/claude-ask/guard.sh.
+# Memory is a real session of whichever tool is answering. Its id lives in a
+# shell variable, so each terminal has its own thread and closing the tab ends
+# it.
+#
+# Nothing in this file knows about any particular tool. A tool is a file in
+# tools/ that defines a handful of functions - see "Adding a tool" in the
+# README. ASK_TOOL picks one, ASK_MODEL overrides its model.
 
 # Where this file lives, so the whole thing works wherever it is checked out.
 ASK_HOME=$(cd "$(dirname "${BASH_SOURCE[0]}")" 2>/dev/null && pwd) || ASK_HOME="$PWD"
 
-# The hook config is built here instead of being kept in a file, so no absolute
-# path has to be written down anywhere.
-if command -v jq >/dev/null 2>&1; then
-  ASK_SETTINGS=$(jq -cn --arg cmd "$ASK_HOME/guard.sh" \
-    '{hooks:{PreToolUse:[{matcher:"*",hooks:[{type:"command",command:$cmd,timeout:300}]}]}}')
-else
-  echo "ask: jq is required" >&2
-  ASK_SETTINGS='{}'
-fi
-
-ASK_DIR="${XDG_RUNTIME_DIR:-/tmp}/claude-ask-$(id -u)"
+ASK_DIR="${XDG_RUNTIME_DIR:-/tmp}/ask-$(id -u)"
 mkdir -p "$ASK_DIR" 2>/dev/null && chmod 700 "$ASK_DIR" 2>/dev/null
-# One flag per shell: another terminal's question must not wipe the flag while
-# this terminal is still waiting for a y/N answer.
-export ASK_PROMPT_FLAG="$ASK_DIR/prompting.$$"
-# Set when you answer "a" to a prompt. Cleared before every question, so
-# "allow everything" never outlives the question you said it in.
-export ASK_ALLOW_ALL="$ASK_DIR/allow-all.$$"
-ASK_SESSION=""     # thread for this terminal, empty until the first answer
-ASK_TURN=0         # questions asked in this thread
 
+# One flag per shell: another terminal's question must not wipe the flag while
+# this terminal is still waiting for an answer. Any tool may touch this file
+# while it has a question on the screen and the spinner will stop drawing.
+export ASK_PROMPT_FLAG="$ASK_DIR/prompting.$$"
+
+ASK_TOOL="${ASK_TOOL:-claude}"
+ASK_TOOLS_DIR="${ASK_TOOLS_DIR:-$ASK_HOME/tools}"
+
+# Load every tool in a folder. ask.sh calls this once for ASK_TOOLS_DIR; call
+# it again yourself to add a tool that lives somewhere else.
+#
+# Everything ending in .sh here is sourced, so a program a tool runs rather
+# than a tool definition must not end in .sh - tools/claude-guard is one.
+_ask_load_tools() {
+  local f
+  for f in "$1"/*.sh; do [ -f "$f" ] && . "$f"; done
+}
+_ask_load_tools "$ASK_TOOLS_DIR"
+
+ASK_SESSION=""       # thread for this terminal, empty until the first answer
+ASK_SESSION_TOOL=""  # which tool that thread belongs to
+ASK_TURN=0           # questions asked in this thread
+
+# Shared with every tool. How it reaches the model is the tool's business:
+# a flag on the command line, or pasted in front of the question.
 _ask_style='Answer in one short sentence, plain text. No preamble, no explanation.
 Never answer from command output you have already seen: run the commands again so
 the answer describes the machine as it is right now.'
+
+# Is the chosen tool usable? Checked when a question is asked rather than when
+# this file is sourced, because ASK_TOOL can be changed at any point after.
+# A tool whose command is a shell function counts as installed, which is what
+# lets a fake tool be tested without putting anything on the PATH.
+_ask_ready() {
+  if ! declare -F "_ask_${ASK_TOOL}_call" >/dev/null 2>&1; then
+    printf 'ask: no tool called %s in %s\n' "$ASK_TOOL" "$ASK_TOOLS_DIR" >&2
+    return 1
+  fi
+  if ! command -v "$ASK_TOOL" >/dev/null 2>&1; then
+    printf 'ask: %s is not on your PATH\n' "$ASK_TOOL" >&2
+    return 1
+  fi
+  return 0
+}
+
+# Does this tool provide an optional part of the contract?
+_ask_has() { declare -F "_ask_${ASK_TOOL}_$1" >/dev/null 2>&1; }
+
+# Wall clock in milliseconds, or 0 where date cannot produce it. Measured here
+# so every tool has a duration to report, whether or not it reports one itself.
+_ask_ms() {
+  local t; t=$(date +%s%3N 2>/dev/null)
+  case "$t" in
+    ''|*[!0-9]*) printf '0' ;;
+    *)           printf '%s' "$t" ;;
+  esac
+}
 
 _ask_spinner() {
   local turn=$1 frames=(⠋ ⠙ ⠹ ⠸ ⠼ ⠴ ⠦ ⠧ ⠇ ⠏) i=0 hushed=0
   SECONDS=0
   while :; do
     if [ -e "$ASK_PROMPT_FLAG" ]; then
-      # The guard has a question on screen. Clear our line once and then write
-      # nothing at all: its "Allow? [y/N] " has no newline after it, so any
-      # further \r\033[K would wipe the line the user is typing on.
+      # The tool has a question on screen. Clear our line once and then write
+      # nothing at all: its prompt has no newline after it, so any further
+      # \r\033[K would wipe the line the user is typing on.
       [ "$hushed" = 0 ] && { printf '\r\033[K' >&2; hushed=1; }
       sleep 0.2
       continue
@@ -57,12 +96,12 @@ _ask_spinner() {
 
 _ask_help() {
   cat <<'EOF'
-ask - ask Claude Code a question, get one short answer
+ask - ask a coding agent a question, get one short answer
 
   ask <question>     answer one question and stop
   ask                keep asking - blank line or Ctrl-C ends it
   ask -n [question]  forget the thread and start a new one
-  ask -i             open the current thread in interactive Claude Code
+  ask -i             open the current thread in the tool's own interface
   ask -s             show the thread id and where its transcript lives
 
 At a confirmation prompt: y allows once, a allows everything until that
@@ -70,7 +109,10 @@ question finishes, anything else says no.
   ask -h             this help
 
 The thread lives in this terminal only and ends when you close it.
-Read-only commands run silently; anything else asks you to confirm.
+
+ASK_TOOL picks which tool answers (default claude), ASK_MODEL overrides its
+model. Changing ASK_TOOL starts a new thread, because a thread id means
+nothing to another tool.
 
 An apostrophe on the command line opens a quote and bash will wait for the
 closing one, so type: ask "what's this file" - or just run ask on its own.
@@ -82,40 +124,20 @@ _ask_show() {
     echo "ask: no thread in this terminal yet" >&2
     return 1
   fi
-  printf 'thread %s (turn %s)\n' "$ASK_SESSION" "$ASK_TURN"
-  local f
-  f=$(find "${CLAUDE_CONFIG_DIR:-$HOME/.claude}/projects" -name "$ASK_SESSION.jsonl" -print -quit 2>/dev/null)
-  if [ -n "$f" ]; then printf 'transcript %s\n' "$f"
-  else printf 'transcript not written yet\n'; fi
+  local tool="${ASK_SESSION_TOOL:-$ASK_TOOL}"
+  printf 'thread %s (turn %s, %s)\n' "$ASK_SESSION" "$ASK_TURN" "$tool"
+  declare -F "_ask_${tool}_show" >/dev/null 2>&1 && "_ask_${tool}_show" "$ASK_SESSION"
+  return 0
 }
 
-# The one-line summary printed after an answer. Separate from ask() so its
-# wording and arithmetic can be tested without running anything.
-_ask_report() {
-  printf '%s' "$1" | jq -r --argjson turn "$2" '
-    def k: if . >= 1000 then ((. / 100 | round) / 10 | tostring) + "k" else tostring end;
-    (.usage.input_tokens // 0)                as $i  |
-    (.usage.cache_read_input_tokens // 0)     as $cr |
-    (.usage.cache_creation_input_tokens // 0) as $cc |
-    "turn \($turn) · \(((.duration_ms // 0) / 100 | round) / 10)s · " +
-    "\($i + $cr + $cc | k) in (\($cr | k) cached) / \((.usage.output_tokens // 0) | k) out · " +
-    "$\(((.total_cost_usd // 0) * 10000 | round) / 10000) api-equivalent"
-  ' 2>/dev/null
-}
-
-# One call to claude. Answer lands in $1 (a file), stderr in $2. Returns its
-# exit code. The subshell keeps job notices out of the caller's shell.
+# One call to the tool. Answer lands in $1 (a file), stderr in $2. Returns its
+# exit code. The subshell keeps job notices out of the caller's shell, and the
+# background job means the tool never inherits the terminal's stdin.
 _ask_call() {
   local out=$1 err=$2 question=$3 turn=$4
   (
     set +m
-    claude -p --output-format json --model haiku \
-      --strict-mcp-config \
-      --disable-slash-commands \
-      --settings "$ASK_SETTINGS" \
-      ${ASK_SESSION:+--resume "$ASK_SESSION"} \
-      --append-system-prompt "$_ask_style" \
-      "$question" > "$out" 2> "$err" &
+    "_ask_${ASK_TOOL}_call" "$out" "$err" "$question" &
     cpid=$!
     spin=""
     [ -t 2 ] && { _ask_spinner "$turn" & spin=$!; }
@@ -151,11 +173,16 @@ ask() {
     -h|--help)        _ask_help; return 0 ;;
     -s|--show)        _ask_show; return $? ;;
     -i|--interactive)
+      _ask_ready || return 1
       if [ -z "$ASK_SESSION" ]; then
         echo "ask: no thread in this terminal yet" >&2
         return 1
       fi
-      claude --resume "$ASK_SESSION"
+      if ! _ask_has interactive; then
+        printf 'ask: %s has no interactive mode\n' "$ASK_TOOL" >&2
+        return 1
+      fi
+      "_ask_${ASK_TOOL}_interactive" "$ASK_SESSION"
       return $? ;;
     -n|--new)         fresh=1; shift ;;
   esac
@@ -169,17 +196,31 @@ ask() {
 }
 
 _ask_one() {
-  local out err rc raw result sid report turn attempt
+  local out err rc raw answer sid report turn attempt t0 ms failed
+
+  _ask_ready || return 1
+
+  # A thread id belongs to the tool that issued it. Switching tools mid
+  # terminal starts over rather than handing the id to something that has
+  # never heard of it.
+  if [ -n "$ASK_SESSION" ] && [ "$ASK_SESSION_TOOL" != "$ASK_TOOL" ]; then
+    printf 'ask: tool is now %s, asking on a new thread\n' "$ASK_TOOL" >&2
+    ASK_SESSION=""; ASK_TURN=0
+  fi
+
   out="$ASK_DIR/ask-$$-out"
   err="$ASK_DIR/ask-$$-err"
   : > "$out" || return 1
   : > "$err" || return 1
-  rm -f "$ASK_PROMPT_FLAG" "$ASK_ALLOW_ALL"
+  rm -f "$ASK_PROMPT_FLAG"
 
   for attempt in 1 2; do
     turn=$(( ASK_TURN + 1 ))
+    t0=$(_ask_ms)
     _ask_call "$out" "$err" "$1" "$turn"
     rc=$?
+    ms=$(( $(_ask_ms) - t0 ))
+    [ "$ms" -lt 0 ] && ms=0
 
     # Killed by a signal, almost always your Ctrl-C. Stop here: do not print a
     # half-finished answer and do not ask again on a new thread.
@@ -188,12 +229,11 @@ _ask_one() {
       return "$rc"
     fi
 
-    raw=$(cat "$out")
-    result=$(printf '%s' "$raw" | jq -re '.result // empty' 2>/dev/null)
+    answer=$("_ask_${ASK_TOOL}_answer" "$out" 2>/dev/null)
 
     # A thread can go missing - the transcript was cleaned up, or the id is
     # from a directory this shell can no longer see. Say so and start over.
-    if [ -z "$result" ] && [ "$rc" -ne 0 ] && [ -n "$ASK_SESSION" ] && [ "$attempt" -eq 1 ]; then
+    if [ -z "$answer" ] && [ "$rc" -ne 0 ] && [ -n "$ASK_SESSION" ] && [ "$attempt" -eq 1 ]; then
       echo "ask: could not continue the thread, asking on a new thread" >&2
       ASK_SESSION=""; ASK_TURN=0
       continue
@@ -202,29 +242,32 @@ _ask_one() {
   done
 
   # Nothing we can read. Show whatever came back rather than an empty line.
-  if [ -z "$result" ]; then
+  if [ -z "$answer" ]; then
+    raw=$(cat "$out")
     [ -n "$raw" ] && printf '%s\n' "$raw"
     [ -s "$err" ] && cat "$err" >&2
-    rm -f "$out" "$err" "$ASK_PROMPT_FLAG" "$ASK_ALLOW_ALL"
+    rm -f "$out" "$err" "$ASK_PROMPT_FLAG"
     [ "$rc" -eq 0 ] && rc=1
     return $rc
   fi
 
-  printf '%s\n' "$result"
+  printf '%s\n' "$answer"
   [ -s "$err" ] && cat "$err" >&2
 
-  sid=$(printf '%s' "$raw" | jq -re '.session_id // empty' 2>/dev/null)
-  [ -n "$sid" ] && ASK_SESSION=$sid
+  sid=$("_ask_${ASK_TOOL}_session" "$out" 2>/dev/null)
+  if [ -n "$sid" ]; then ASK_SESSION=$sid; ASK_SESSION_TOOL=$ASK_TOOL; fi
   ASK_TURN=$turn
 
   if [ -t 2 ]; then
-    report=$(_ask_report "$raw" "$turn")
+    report=$("_ask_${ASK_TOOL}_report" "$out" "$turn" "$ms" 2>/dev/null)
     [ -n "$report" ] && printf '\033[90m%s\033[0m\n' "$report" >&2
   fi
 
-  rm -f "$out" "$err" "$ASK_PROMPT_FLAG" "$ASK_ALLOW_ALL"
-  if printf '%s' "$raw" | jq -e '.is_error == true' >/dev/null 2>&1; then
-    return 1
-  fi
+  # The tool can say the answer it just printed is a failure message.
+  failed=0
+  if _ask_has failed && "_ask_${ASK_TOOL}_failed" "$out"; then failed=1; fi
+
+  rm -f "$out" "$err" "$ASK_PROMPT_FLAG"
+  [ "$failed" = 1 ] && return 1
   return $rc
 }

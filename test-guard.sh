@@ -15,7 +15,7 @@ trap 'rm -rf "$TMP"' EXIT
 verdict() {
   local out
   out=$(printf '{"tool_name":"Bash","tool_input":{"command":%s}}' "$(jq -Rn --arg c "$1" '$c')" \
-        | ASK_GUARD_TTY=/dev/null timeout 5 ./guard.sh 2>/dev/null)
+        | ASK_GUARD_TTY=/dev/null timeout 5 ./tools/claude-guard 2>/dev/null)
   [ -z "$out" ] && { echo hung; return; }
   if [ "$(printf '%s' "$out" | jq -r '.hookSpecificOutput.permissionDecisionReason')" = "read-only command" ]
   then echo silent; else echo asks; fi
@@ -24,7 +24,7 @@ verdict() {
 verdict_tool() { # verdict_tool <tool_name> <file_path>
   local out
   out=$(printf '{"tool_name":"%s","tool_input":{"file_path":"%s"}}' "$1" "${2:-/tmp/x}" \
-        | ASK_GUARD_TTY=/dev/null timeout 5 ./guard.sh 2>/dev/null)
+        | ASK_GUARD_TTY=/dev/null timeout 5 ./tools/claude-guard 2>/dev/null)
   [ -z "$out" ] && { echo hung; return; }
   if [ "$(printf '%s' "$out" | jq -r '.hookSpecificOutput.permissionDecision')" = "allow" ]
   then echo silent; else echo asks; fi
@@ -106,7 +106,7 @@ want_tool asks SomeFutureTool
 
 echo "== the decision is always valid JSON =="
 out=$(printf '{"tool_name":"Bash\\"quote","tool_input":{"command":"rm -rf /x"}}' \
-      | ASK_GUARD_TTY=/dev/null timeout 5 ./guard.sh 2>/dev/null)
+      | ASK_GUARD_TTY=/dev/null timeout 5 ./tools/claude-guard 2>/dev/null)
 if printf '%s' "$out" | jq -e . >/dev/null 2>&1; then
   printf '  \033[32mok\033[0m   quote in tool name stays valid JSON\n'; pass=$((pass+1))
 else
@@ -118,7 +118,7 @@ echo "== a y still lands when the terminal is in raw mode =="
 printf '{"tool_name":"Bash","tool_input":{"command":"rm -rf /tmp/x"}}' > "$TMP/in.json"
 cat > "$TMP/raw.sh" <<EOF
 stty raw -echo
-ASK_GUARD_TIMEOUT=3 setsid bash -c '$PWD/guard.sh < $TMP/in.json > $TMP/out.json'
+ASK_GUARD_TIMEOUT=3 setsid bash -c '$PWD/tools/claude-guard < $TMP/in.json > $TMP/out.json'
 stty sane
 EOF
 printf 'y\r' | script -qec "bash $TMP/raw.sh" /dev/null >/dev/null 2>&1
@@ -136,7 +136,7 @@ rm -f "$ASK_ALLOW_ALL"
 # pressing a: allows, and leaves the marker behind
 printf '{"tool_name":"Bash","tool_input":{"command":"rm -rf /tmp/x"}}' > "$TMP/in.json"
 cat > "$TMP/key.sh" <<EOF
-ASK_GUARD_TIMEOUT=3 ASK_ALLOW_ALL=$TMP/allow-all setsid bash -c '$PWD/guard.sh < $TMP/in.json > $TMP/out.json'
+ASK_GUARD_TIMEOUT=3 ASK_ALLOW_ALL=$TMP/allow-all setsid bash -c '$PWD/tools/claude-guard < $TMP/in.json > $TMP/out.json'
 EOF
 printf 'a' | script -qec "bash $TMP/key.sh" /dev/null >/dev/null 2>&1
 got=$(jq -r '.hookSpecificOutput.permissionDecision // "none"' "$TMP/out.json" 2>/dev/null)
@@ -147,7 +147,7 @@ got=$(jq -r '.hookSpecificOutput.permissionDecision // "none"' "$TMP/out.json" 2
 
 # with the marker in place, the next command runs without any terminal at all
 out=$(printf '{"tool_name":"Bash","tool_input":{"command":"rm -rf /tmp/y"}}' \
-      | ASK_GUARD_TTY=/dev/null timeout 5 ./guard.sh 2>/dev/null)
+      | ASK_GUARD_TTY=/dev/null timeout 5 ./tools/claude-guard 2>/dev/null)
 reason=$(printf '%s' "$out" | jq -r '.hookSpecificOutput.permissionDecisionReason')
 [ "$reason" = "allowed for the rest of this question" ] \
   && { printf '  \033[32mok\033[0m   later commands stop asking\n'; pass=$((pass+1)); } \
@@ -155,14 +155,14 @@ reason=$(printf '%s' "$out" | jq -r '.hookSpecificOutput.permissionDecisionReaso
 
 # a Write is covered too, not just Bash
 out=$(printf '{"tool_name":"Write","tool_input":{"file_path":"/tmp/z"}}' \
-      | ASK_GUARD_TTY=/dev/null timeout 5 ./guard.sh 2>/dev/null)
+      | ASK_GUARD_TTY=/dev/null timeout 5 ./tools/claude-guard 2>/dev/null)
 [ "$(printf '%s' "$out" | jq -r '.hookSpecificOutput.permissionDecision')" = allow ] \
   && { printf '  \033[32mok\033[0m   covers other tools too\n'; pass=$((pass+1)); } \
   || { printf '  \033[31mFAIL\033[0m Write still asked\n'; fail=$((fail+1)); }
 
 rm -f "$ASK_ALLOW_ALL"
 out=$(printf '{"tool_name":"Bash","tool_input":{"command":"rm -rf /tmp/y"}}' \
-      | ASK_GUARD_TTY=/dev/null timeout 5 ./guard.sh 2>/dev/null)
+      | ASK_GUARD_TTY=/dev/null timeout 5 ./tools/claude-guard 2>/dev/null)
 [ "$(printf '%s' "$out" | jq -r '.hookSpecificOutput.permissionDecision')" = deny ] \
   && { printf '  \033[32mok\033[0m   asking resumes once the marker is gone\n'; pass=$((pass+1)); } \
   || { printf '  \033[31mFAIL\033[0m still allowed after the marker went\n'; fail=$((fail+1)); }

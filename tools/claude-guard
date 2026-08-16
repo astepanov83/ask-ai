@@ -1,5 +1,8 @@
 #!/bin/bash
-# PreToolUse guard for the `ask` shell function.
+# PreToolUse guard for the claude tool of the `ask` shell function.
+#
+# This is claude's own confirmation mechanism, wired up by tools/claude.sh.
+# Another tool is free to do this differently or not at all.
 #
 # Commands that only look at the machine run silently. Everything else is
 # printed and confirmed with y/N. In -p mode Claude Code cannot show a
@@ -138,7 +141,7 @@ if [ -n "$allow_all" ] && [ -e "$allow_all" ]; then
 fi
 
 # Tell the spinner in ask() to stop drawing while the question is on screen.
-flag="${ASK_PROMPT_FLAG:-${XDG_RUNTIME_DIR:-/tmp}/claude-ask.prompting}"
+flag="${ASK_PROMPT_FLAG:-${XDG_RUNTIME_DIR:-/tmp}/ask.prompting}"
 : > "$flag" 2>/dev/null
 trap 'rm -f "$flag" 2>/dev/null' EXIT
 sleep 0.25   # let the spinner clear its line first
